@@ -7,6 +7,7 @@ import time
 
 from dotenv_flow import dotenv_flow
 from openai import OpenAI
+from openai.types import CompletionUsage
 
 dotenv_flow("dev")
 
@@ -33,6 +34,50 @@ PROVIDERS = {
     }
 }
 
+def extract_token_usage(usage: CompletionUsage) -> tuple[int, int | None]:
+    """usage から出力トークン数と、そのうち思考部分のトークン数を取り出す"""
+    details = usage.completion_tokens_details
+    reasoning_tokens = details.reasoning_tokens if details else None
+    return usage.completion_tokens, reasoning_tokens
+
+
+def print_performance_metrics(  # noqa: PLR0913
+    start_time: float,
+    first_token_time: float,
+    first_content_time: float | None,
+    end_time: float,
+    completion_tokens: int | None,
+    reasoning_tokens: int | None,
+    chunk_count: int,
+) -> None:
+    """TTFT・レイテンシ・スループットを表示する"""
+    ttft = (first_token_time - start_time) * 1000
+    total_latency = (end_time - start_time) * 1000
+    generation_time = end_time - first_token_time
+
+    # usage を返さないサーバーではチャンク数で代用する (1チャンク=1トークンとは限らない)
+    if completion_tokens is not None:
+        output_tokens, source = completion_tokens, "usage"
+    else:
+        output_tokens, source = chunk_count, "chunk count, estimated"
+
+    print("\n" + "="*40)
+    print("📊 Performance Metrics")
+    print("="*40)
+    print(f"TTFT (Time To First Token): {ttft:.2f} ms")
+    # 推論モデルでは思考部分が先に届くため、本文が出始めた時刻も別に表示する
+    if first_content_time and first_content_time > first_token_time:
+        print(f"Time To First Content     : {(first_content_time - start_time) * 1000:.2f} ms")
+    print(f"Total Latency             : {total_latency:.2f} ms")
+    print(f"Output Tokens             : {output_tokens} ({source})")
+    if reasoning_tokens:
+        print(f"  (reasoning tokens)      : {reasoning_tokens}")
+    # 最初のトークンは TTFT に含まれるため、残りのトークン数を生成時間で割る
+    if generation_time > 0 and output_tokens > 1:
+        print(f"Throughput                : {(output_tokens - 1) / generation_time:.2f} tokens/sec")
+    print("="*40)
+
+
 def request_chat_completion_streaming(client: OpenAI, model_name: str, prompts: str) -> None:
     """
     Chat Completions APIをストリーミングモードで呼び出す
@@ -41,9 +86,11 @@ def request_chat_completion_streaming(client: OpenAI, model_name: str, prompts: 
     print("\n--- Chat Completions ストリーミングリクエスト ---")
 
     start_time = time.perf_counter()
-    first_token_time = None
+    first_token_time = None    # 思考部分か本文のどちらかが最初に届いた時刻
+    first_content_time = None  # 本文が最初に届いた時刻
     chunk_count = 0
     completion_tokens = None
+    reasoning_tokens = None
 
     try:
         stream = client.chat.completions.create(
@@ -62,43 +109,36 @@ def request_chat_completion_streaming(client: OpenAI, model_name: str, prompts: 
         for chunk in stream:
             # usage は choices が空の最終チャンクに入るため、choices のチェックより先に拾う
             if chunk.usage and chunk.usage.completion_tokens is not None:
-                completion_tokens = chunk.usage.completion_tokens
+                completion_tokens, reasoning_tokens = extract_token_usage(chunk.usage)
 
             if not chunk.choices:
                 continue
 
             # completions APIの .text ではなく、chat completions APIの .delta.content を使用
-            content = chunk.choices[0].delta.content
-            if content:
+            delta = chunk.choices[0].delta
+            content = delta.content
+            # 推論モデルは本文の前に思考部分を返す (vLLM等は reasoning_content、OpenRouter等は reasoning)
+            extra = delta.model_extra or {}
+            reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+
+            if content or reasoning:
+                now = time.perf_counter()
                 if first_token_time is None:
-                    first_token_time = time.perf_counter()
-                print(content, end="", flush=True)
+                    first_token_time = now
+                if content and first_content_time is None:
+                    first_content_time = now
                 chunk_count += 1
+            if content:
+                print(content, end="", flush=True)
         print()
 
         end_time = time.perf_counter()
 
         if first_token_time:
-            ttft = (first_token_time - start_time) * 1000
-            total_latency = (end_time - start_time) * 1000
-            generation_time = end_time - first_token_time
-
-            # usage を返さないサーバーではチャンク数で代用する (1チャンク=1トークンとは限らない)
-            if completion_tokens is not None:
-                output_tokens, source = completion_tokens, "usage"
-            else:
-                output_tokens, source = chunk_count, "chunk count, estimated"
-
-            print("\n" + "="*40)
-            print("📊 Performance Metrics")
-            print("="*40)
-            print(f"TTFT (Time To First Token): {ttft:.2f} ms")
-            print(f"Total Latency             : {total_latency:.2f} ms")
-            print(f"Output Tokens             : {output_tokens} ({source})")
-            # 最初のトークンは TTFT に含まれるため、残りのトークン数を生成時間で割る
-            if generation_time > 0 and output_tokens > 1:
-                print(f"Throughput                : {(output_tokens - 1) / generation_time:.2f} tokens/sec")
-            print("="*40)
+            print_performance_metrics(
+                start_time, first_token_time, first_content_time, end_time,
+                completion_tokens, reasoning_tokens, chunk_count,
+            )
 
     except Exception as e:
         print(f"リクエスト中にエラーが発生しました: {e}")
